@@ -68,6 +68,7 @@ if (-not (Test-Path (Join-Path $Root ".git"))) {
     return
 }
 
+$ErrorActionPreference = "Continue"
 & git -C $Root add -A
 & git -C $Root diff --cached --quiet
 $hasChanges = ($LASTEXITCODE -ne 0)
@@ -80,8 +81,9 @@ if ($hasChanges) {
     Write-Host "Nessuna nuova modifica da committare." -ForegroundColor Gray
 }
 
-$origin = (& git -C $Root remote get-url origin 2>$null)
-if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($origin)) {
+$remotes = @(& git -C $Root remote)
+if ($remotes -contains "origin") {
+    $origin = (& git -C $Root remote get-url origin) -join ""
     Write-Host "Push su $origin..." -ForegroundColor Cyan
     & git -C $Root push -u origin main
     if ($LASTEXITCODE -ne 0) { throw "git push fallito." }
@@ -93,3 +95,4 @@ if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($origin)) {
     Write-Host "  git remote add origin https://github.com/Stramontante/FFOnline-Mod.git" -ForegroundColor White
     Write-Host "  git push -u origin main" -ForegroundColor White
 }
+$ErrorActionPreference = "Stop"
