@@ -1,7 +1,7 @@
 {
   "id": "FFOnline",
   "name": "FFOnline Co-op",
-  "version": "2.11",
+  "version": "2.13",
   "tags": ["multiplayer", "menus", "sub-party"],
   "author": "FFOnline",
   "description": "Co-op LAN mod (Host/Guest): Host owns the save, per-hero bags & shared Gil; Guests join any time, plus built-in combat reach ring.",

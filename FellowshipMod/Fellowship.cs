@@ -208,9 +208,13 @@ namespace Fellowship
 				string to = (e.To ?? "").ToUpperInvariant();
 				if (to.Contains("TITLE")) _onOverworld = false;
 			});
-			Game.Events.Subscribe<MapEntered>(e => UpdateOverworldFromScene(e.Scene));
-			Game.Events.Subscribe<TitleShown>(e => { _onOverworld = false; DropAllFigures(); Gil?.Reset(); });
-			Game.Events.Subscribe<MapLeaving>(e => DropAllFigures());
+			Game.Events.Subscribe<MapEntered>(e =>
+			{
+				UpdateOverworldFromScene(e.Scene);
+				OnSafeMapEntered();
+			});
+			Game.Events.Subscribe<TitleShown>(e => { _onOverworld = false; _hasEntrySafePos = false; _hasLastSafePos = false; _safeMap = null; DropAllFigures(); Gil?.Reset(); });
+			Game.Events.Subscribe<MapLeaving>(e => { _hasEntrySafePos = false; _hasLastSafePos = false; _safeMap = null; DropAllFigures(); });
 		}
 
 		private void UpdateOverworldFromScene(SceneInfo scene)
@@ -329,6 +333,25 @@ namespace Fellowship
 			if (_frames % 6 == 0 || state != _lastState) { SendState(state); _lastState = state; }
 			Expire();
 			Resend();
+			if (_frames % 30 == 0
+				&& Game.Hero != null
+				&& Game.Hero.Present
+				&& !Game.Battle.InBattle
+				&& !Game.Title.IsShowing
+				&& !Journey.Choosing
+				&& !Game.Field.Busy
+				&& !string.IsNullOrEmpty(Game.Field.Map)
+				&& Game.Field.Map != Journey.ShrineMap)
+			{
+				Vector3 cur = Game.Hero.Position;
+				if (IsGroundedSafe(cur, out Vector3 sp) && Math.Abs(sp.Y - cur.Y) <= 4f)
+				{
+					_safeMap = Game.Field.Map;
+					_lastSafePos = sp;
+					_hasLastSafePos = true;
+					if (!_hasEntrySafePos) { _entrySafePos = sp; _hasEntrySafePos = true; }
+				}
+			}
 			if (_frames % 180 == 120)
 			{
 				SendRecordsNow();
@@ -547,9 +570,6 @@ namespace Fellowship
 				case "FS":  // world progress snapshot
 					World.OnSnapshotPacket(t, f);
 					break;
-				case "RC":  // test-only chest reset (requires FELLOWSHIP_TEST_RESET_CHESTS=1)
-					World.OnResetChestsPacket(t, f);
-					break;
 				case "GL":  // Host -> Guest shared Gil total
 					Gil.OnGilTotal(t, f);
 					break;
@@ -698,16 +718,156 @@ namespace Fellowship
 		}
 
 		private Traveller _travel;
+		private string _safeMap;
+		private Vector3 _entrySafePos;
+		private bool _hasEntrySafePos;
+		private Vector3 _lastSafePos;
+		private bool _hasLastSafePos;
+		private bool _unstuckPending;
+		private DateTime _lastUnstuckAt = DateTime.MinValue;
+		private bool _snapGroundAfterWarp;
+		private static readonly Vector3 EmergencyTownPos = new Vector3(0f, 0f, 155f);
+
+		private static bool IsGroundedSafe(Vector3 p, out Vector3 snapped)
+		{
+			snapped = p;
+			float? gh = Game.Field.GroundHeight(new Vector3(p.X, p.Y + 12f, p.Z));
+			if (!gh.HasValue) return false;
+			snapped = new Vector3(p.X, gh.Value, p.Z);
+			return Game.Field.Walkable(snapped);
+		}
+
+		private static bool TryFindNearbyWalkable(Vector3 origin, out Vector3 safe)
+		{
+			foreach (float lift in new[] { 24f, 120f })
+			{
+				float? gh = Game.Field.GroundHeight(new Vector3(origin.X, origin.Y + lift, origin.Z));
+				if (gh.HasValue)
+				{
+					Vector3 candidate = new Vector3(origin.X, gh.Value, origin.Z);
+					if (Game.Field.Walkable(candidate)) { safe = candidate; return true; }
+				}
+			}
+			foreach (float r in new[] { 4f, 8f, 14f, 22f })
+			{
+				for (int step = 0; step < 8; step++)
+				{
+					double a = Math.PI * 2.0 * step / 8.0;
+					Vector3 probe = new Vector3(origin.X + (float)Math.Cos(a) * r, origin.Y, origin.Z + (float)Math.Sin(a) * r);
+					foreach (float lift in new[] { 24f, 120f })
+					{
+						float? gh = Game.Field.GroundHeight(new Vector3(probe.X, probe.Y + lift, probe.Z));
+						if (gh.HasValue)
+						{
+							Vector3 candidate = new Vector3(probe.X, gh.Value, probe.Z);
+							if (Game.Field.Walkable(candidate)) { safe = candidate; return true; }
+						}
+					}
+				}
+			}
+			safe = origin;
+			return false;
+		}
+
+		private void OnSafeMapEntered()
+		{
+			if (Game.Hero == null || !Game.Hero.Present || string.IsNullOrEmpty(Game.Field.Map) || Game.Field.Map == Journey.ShrineMap) return;
+			if (_snapGroundAfterWarp)
+			{
+				_snapGroundAfterWarp = false;
+				if (!Game.Field.Walkable(Game.Hero.Position) && TryFindNearbyWalkable(Game.Hero.Position, out Vector3 fixedPos))
+				{
+					Game.Hero.Teleport(fixedPos);
+				}
+			}
+			_safeMap = Game.Field.Map;
+			if (IsGroundedSafe(Game.Hero.Position, out Vector3 sp))
+			{
+				_entrySafePos = sp;
+				_hasEntrySafePos = true;
+				_lastSafePos = sp;
+				_hasLastSafePos = true;
+			}
+		}
+
+		public bool RequestUnstuck()
+		{
+			if (Game.Battle.InBattle || Game.Title.IsShowing || Journey.Choosing || Game.Hero == null || !Game.Hero.Present) return false;
+			_unstuckPending = true;
+			return true;
+		}
 
 		private void Travel()
 		{
+			if (_unstuckPending && !Game.Field.Busy && Game.Menus.Current == null && Game.Hero.Present)
+			{
+				_unstuckPending = false;
+				bool forceEmergency = (DateTime.UtcNow - _lastUnstuckAt).TotalSeconds <= 6.0;
+				_lastUnstuckAt = DateTime.UtcNow;
+
+				Vector3 cur = Game.Hero.Position;
+				Vector3 dest = default;
+				bool foundLocal = false;
+
+				if (!forceEmergency)
+				{
+					if (!Game.Field.Walkable(cur) && TryFindNearbyWalkable(cur, out Vector3 nearby) && Vector3.Distance(cur, nearby) > 1f)
+					{
+						dest = nearby;
+						foundLocal = true;
+					}
+					else if (_hasEntrySafePos && _safeMap == Game.Field.Map && Game.Field.Walkable(_entrySafePos) && Vector3.Distance(cur, _entrySafePos) > 3f)
+					{
+						dest = _entrySafePos;
+						foundLocal = true;
+					}
+					else if (_hasLastSafePos && _safeMap == Game.Field.Map && Game.Field.Walkable(_lastSafePos) && Vector3.Distance(cur, _lastSafePos) > 3f)
+					{
+						dest = _lastSafePos;
+						foundLocal = true;
+					}
+					else
+					{
+						string myMap = EffectiveMap;
+						foreach (Traveller peer in _travellers.Values)
+						{
+							if (peer.Map == myMap && IsGroundedSafe(peer.Position, out Vector3 matePos))
+							{
+								dest = matePos;
+								foundLocal = true;
+								break;
+							}
+						}
+					}
+				}
+
+				if (foundLocal)
+				{
+					Game.Hero.Teleport(dest);
+					Game.Screen.Notice("Moved to a safe spot here. Use Unstuck again to warp to Ur.");
+				}
+				else
+				{
+					Game.Field.Warp("t01_01", EmergencyTownPos);
+					Game.Screen.Notice("Emergency warp to Ur (safe town).");
+				}
+				return;
+			}
+
 			if (_travel == null || Game.Field.Busy || Game.Menus.Current != null || !Game.Hero.Present) return;
 			Traveller t = _travel;
 			_travel = null;
 			if (t.Map == null) return;
-			Vector3 beside = new Vector3(t.Position.X + 8, t.Position.Y, t.Position.Z);
-			if (t.Map == EffectiveMap) Game.Hero.Teleport(Game.Field.OnGround(beside));
-			else if (Journey.IsWarpableMap(t.Map)) Game.Field.Warp(t.Map, beside);
+			if (t.Map == EffectiveMap)
+			{
+				Vector3 dest = IsGroundedSafe(t.Position, out Vector3 gp) ? gp : Game.Field.OnGround(t.Position);
+				Game.Hero.Teleport(dest);
+			}
+			else if (Journey.IsWarpableMap(t.Map))
+			{
+				_snapGroundAfterWarp = true;
+				Game.Field.Warp(t.Map, t.Position);
+			}
 			else Game.Screen.Notice(t.Name + " is on the world map - meet them in a town or dungeon.");
 		}
 

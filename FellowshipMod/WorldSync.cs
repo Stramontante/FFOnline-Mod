@@ -3,7 +3,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using OpenFF;
 using OpenFF.Events;
 
@@ -44,14 +43,6 @@ namespace Fellowship
 		private DateTime _snapshotDueAt;
 		private string _pendingInitGroup0;
 		private string _pendingInitGroup1;
-		private readonly Dictionary<int, Npc> _hookedRows = new Dictionary<int, Npc>();
-		private readonly HashSet<int> _openedRows = new HashSet<int>();
-		private int _lastInteractedRow = -1;
-		private string _lastInteractedMap = "";
-		private DateTime _lastInteractedAt = DateTime.MinValue;
-		private DateTime _lastHookScan = DateTime.MinValue;
-		private DateTime _ignoreChestSnapshotsUntil = DateTime.MinValue;
-		private static readonly bool TestChestResetEnabled = Environment.GetEnvironmentVariable("FELLOWSHIP_TEST_RESET_CHESTS") == "1";
 
 		public bool HasPendingInitialSnapshot => _pendingInitGroup0 != null;
 		public void ClearPendingInitialSnapshot() { _pendingInitGroup0 = null; _pendingInitGroup1 = null; }
@@ -91,71 +82,11 @@ namespace Fellowship
 			}
 		}
 
-		private void ResetMapChestTracking()
-		{
-			_hookedRows.Clear();
-			_openedRows.Clear();
-			_lastInteractedRow = -1;
-			_lastInteractedMap = "";
-			_lastInteractedAt = DateTime.MinValue;
-			_lastHookScan = DateTime.MinValue;
-		}
-
-		private void HookMapRows()
-		{
-			if (!IsPlayableField()) return;
-			for (int i = 0; i < 128; i++)
-			{
-				if (_hookedRows.ContainsKey(i)) continue;
-				Npc npc;
-				try
-				{
-					npc = Game.Npcs.ByRow(i);
-					if (npc == null || !npc.Alive || npc.Owner != null) continue;
-				}
-				catch (Exception) { continue; }
-
-				int row = i;
-				npc.Interacted += _ =>
-				{
-					_lastInteractedRow = row;
-					_lastInteractedMap = Game.Field.Map ?? "";
-					_lastInteractedAt = DateTime.UtcNow;
-				};
-				_hookedRows[row] = npc;
-			}
-		}
-
 		private void SendFlagOut(uint group, uint index, bool value, string map)
 		{
 			if (_lastSent.TryGetValue((group, index), out bool prev) && prev == value) return;
 			_lastSent[(group, index)] = value;
 			string body = "F|" + group + "|" + index + "|" + (value ? "1" : "0") + "|" + (map ?? "") + "|" + _service.Id + "-" + (++_seq);
-			if (group == 1u && value && Game.Hero != null && Game.Hero.Present)
-			{
-				Vector3 pos = Game.Hero.Position;
-				int chestRow = -1;
-				if (_lastInteractedRow >= 0 && _lastInteractedMap == (map ?? "") && (DateTime.UtcNow - _lastInteractedAt).TotalSeconds <= 2.5)
-				{
-					try
-					{
-						Npc hit = Game.Npcs.ByRow(_lastInteractedRow);
-						if (hit != null && hit.Alive && hit.Owner == null
-							&& Math.Abs(hit.Position.Y - pos.Y) <= 18f
-							&& NearHoriz(hit.Position, pos, 26f))
-						{
-							chestRow = _lastInteractedRow;
-							_openedRows.Add(chestRow);
-						}
-					}
-					catch (Exception) { }
-				}
-				body += "|" + pos.X.ToString("F1", CultureInfo.InvariantCulture)
-					+ "|" + pos.Y.ToString("F1", CultureInfo.InvariantCulture)
-					+ "|" + pos.Z.ToString("F1", CultureInfo.InvariantCulture)
-					+ "|" + Game.Hero.Yaw.ToString("F1", CultureInfo.InvariantCulture)
-					+ "|" + chestRow;
-			}
 			_service.Send(body);
 			_pendingSends.Add(new PendingFlag
 			{
@@ -181,21 +112,12 @@ namespace Fellowship
 				SendFlagOut(e.Group, e.Index, e.Value, map);
 			});
 
-			Game.Events.Subscribe<MapLeaving>(_ =>
-			{
-				_needsMapReload = false;
-				ResetMapChestTracking();
-			});
+			Game.Events.Subscribe<MapLeaving>(_ => { _needsMapReload = false; });
 
 			Game.Events.Subscribe<MapEntered>(_ =>
 			{
 				_needsMapReload = false;
-				ResetMapChestTracking();
-				if (IsPlayableField())
-				{
-					HookMapRows();
-					if (_service.Travellers.Count > 0) ScheduleSnapshot(2.0);
-				}
+				if (IsPlayableField() && _service.Travellers.Count > 0) ScheduleSnapshot(2.0);
 			});
 		}
 
@@ -233,183 +155,21 @@ namespace Fellowship
 
 			Game.Log("fellowship: flag synced in from " + from.Name + " " + group + "/" + index + " = " + val + " (" + srcMap + ")");
 
-			if (onField && !Game.Battle.InBattle && val && !string.IsNullOrEmpty(srcMap) && srcMap == Game.Field.Map)
+			if (onField && !Game.Battle.InBattle && val && !string.IsNullOrEmpty(srcMap) && srcMap == Game.Field.Map && IsReloadableMap(Game.Field.Map))
 			{
 				if (group == 1u)
 				{
 					Game.Screen.Notice(from.Name + " opened a chest.");
-					if (f.Length >= 13
-						&& float.TryParse(f[9], NumberStyles.Float, CultureInfo.InvariantCulture, out float hx)
-						&& float.TryParse(f[10], NumberStyles.Float, CultureInfo.InvariantCulture, out float hy)
-						&& float.TryParse(f[11], NumberStyles.Float, CultureInfo.InvariantCulture, out float hz)
-						&& float.TryParse(f[12], NumberStyles.Float, CultureInfo.InvariantCulture, out float hyaw))
-					{
-						int chestRow = (f.Length >= 14 && int.TryParse(f[13], out int parsedRow)) ? parsedRow : -1;
-						OpenNearbyChestInPlace(hx, hy, hz, hyaw, chestRow);
-					}
+					_needsMapReload = true;
+					_reloadAt = DateTime.UtcNow.AddSeconds(2.0);
 				}
-				else if (IsReloadableMap(Game.Field.Map))
+				else
 				{
 					if (!_needsMapReload) Game.Screen.Notice(from.Name + " triggered an event here - updating map...");
 					_needsMapReload = true;
 					_reloadAt = DateTime.UtcNow.AddMilliseconds(450);
 				}
 			}
-		}
-
-		private static bool NearHoriz(Vector3 a, Vector3 b, float radius)
-		{
-			float dx = a.X - b.X, dz = a.Z - b.Z;
-			return dx * dx + dz * dz <= radius * radius;
-		}
-
-		private bool IsCandidateChest(Npc npc, Vector3 p, float hx, float hy, float hz)
-		{
-			if (npc == null || !npc.Alive || npc.Owner != null || npc.Hidden || npc.Alpha < 50 || npc.Moving) return false;
-			if (Game.Hero != null && Game.Hero.Present && NearHoriz(p, Game.Hero.Position, 2.5f)) return false;
-			foreach (Traveller t in _service.Travellers)
-			{
-				if (t.Figure != null && t.Figure.Alive && NearHoriz(p, t.Figure.Position, 2.5f)) return false;
-			}
-			if (Math.Abs(p.Y - hy) > 18f) return false;
-			return NearHoriz(p, new Vector3(hx, hy, hz), 26f);
-		}
-
-		private void OpenNearbyChestInPlace(float hx, float hy, float hz, float hyaw, int chestRow)
-		{
-			Npc target = null;
-			int targetRow = -1;
-			bool exactMatch = false;
-
-			if (chestRow >= 0 && !_openedRows.Contains(chestRow))
-			{
-				try
-				{
-					Npc direct = Game.Npcs.ByRow(chestRow);
-					if (direct != null && IsCandidateChest(direct, direct.Position, hx, hy, hz))
-					{
-						target = direct;
-						targetRow = chestRow;
-						exactMatch = true;
-					}
-				}
-				catch (Exception) { }
-			}
-
-			if (target == null)
-			{
-				Vector3 fwdDir = Vector3.FromYaw(hyaw);
-				float fwdX = fwdDir.X;
-				float fwdZ = fwdDir.Z;
-				float bestScore = float.MaxValue;
-
-				for (int i = 0; i < 128; i++)
-				{
-					if (_openedRows.Contains(i)) continue;
-					Npc npc;
-					Vector3 p;
-					try
-					{
-						npc = Game.Npcs.ByRow(i);
-						if (npc == null) continue;
-						p = npc.Position;
-						if (!IsCandidateChest(npc, p, hx, hy, hz)) continue;
-					}
-					catch (Exception) { continue; }
-
-					float dx = p.X - hx, dz = p.Z - hz;
-					float dist = (float)Math.Sqrt(dx * dx + dz * dz);
-					if (dist < 0.5f || dist > 22f) continue;
-
-					float fwd = dx * fwdX + dz * fwdZ;
-					if (fwd <= 0.5f) continue;
-
-					float lat = Math.Abs(dx * fwdZ - dz * fwdX);
-					float score = lat * 2.5f + Math.Abs(fwd - 8f) + dist * 0.25f;
-					if (score < bestScore)
-					{
-						bestScore = score;
-						target = npc;
-						targetRow = i;
-					}
-				}
-			}
-
-			if (target == null) return;
-			try
-			{
-				_openedRows.Add(targetRow);
-				target.OwnChest();
-				target.PlayMotion(1002);
-				Game.Log("fellowship: opened nearby chest in-place ("
-					+ (exactMatch ? "exact row " : "fallback row ") + targetRow + ") at ("
-					+ target.Position.X.ToString("F1", CultureInfo.InvariantCulture) + ", "
-					+ target.Position.Z.ToString("F1", CultureInfo.InvariantCulture) + ")");
-			}
-			catch (Exception) { }
-		}
-
-		public void ResetAllChestsLocal(bool broadcast)
-		{
-			if (!TestChestResetEnabled
-				|| !IsPlayableField()
-				|| Game.Battle.InBattle
-				|| Game.Field.Busy
-				|| Game.Menus.Showing
-				|| Game.Menus.Current != null
-				|| Game.Dialogue.IsOpen) return;
-
-			_applyingRemote = true;
-			try
-			{
-				for (uint idx = ChestMin; idx <= ChestMax; idx++)
-				{
-					try
-					{
-						if (Game.Flags.Get(1u, idx)) Game.Flags.Set(1u, idx, false);
-					}
-					catch (Exception) { }
-					_lastSent.Remove((1u, idx));
-				}
-			}
-			finally { _applyingRemote = false; }
-
-			_openedRows.Clear();
-			_pendingSends.RemoveAll(p => p.Body.StartsWith("F|1|", StringComparison.Ordinal));
-			_lastSnapshotSent = DateTime.UtcNow;
-			_snapshotDue = false;
-			_ignoreChestSnapshotsUntil = DateTime.UtcNow.AddSeconds(3.0);
-
-			if (broadcast)
-			{
-				string body = "RC|" + _service.Id + "-" + (++_seq);
-				_service.Send(body);
-				_pendingSends.Add(new PendingFlag
-				{
-					Body = body,
-					NextSend = DateTime.UtcNow.AddMilliseconds(300),
-					Left = 2,
-				});
-			}
-
-			if (IsReloadableMap(Game.Field.Map))
-			{
-				_needsMapReload = true;
-				_reloadAt = DateTime.UtcNow.AddMilliseconds(250);
-				_lastReload = DateTime.MinValue;
-			}
-
-			Game.Screen.Notice("TEST: Chests reset - reloading room...");
-			Game.Log("fellowship: TEST chest reset executed");
-		}
-
-		public void OnResetChestsPacket(Traveller from, string[] f)
-		{
-			// RC|seq
-			if (!TestChestResetEnabled || f.Length < 5 || !IsPlayableField()) return;
-			if (_seenSeq.Count > 500) _seenSeq.Clear();
-			if (!_seenSeq.Add(f[4])) return;
-			ResetAllChestsLocal(false);
 		}
 
 		public void OnSnapshotPacket(Traveller from, string[] f)
@@ -428,27 +188,37 @@ namespace Fellowship
 			if (!onField && !inBattle) return;
 
 			bool blockStory = !onField || _service.Fight.HasPendingBossInvite || Game.Battle.InBattle || _service.Fight.InSharedBattle;
-			int applied = 0;
+			int storyApplied = 0;
+			int chestApplied = 0;
 			bool affectsRoom = false;
 			if (!blockStory)
 			{
-				applied += MergeSnapshotGroup(f[4], 0u, FlagMin, BitCount, ByteCount, 900, out affectsRoom);
+				storyApplied = MergeSnapshotGroup(f[4], 0u, FlagMin, BitCount, ByteCount, 900, out affectsRoom);
 			}
-			if (f.Length >= 6 && DateTime.UtcNow >= _ignoreChestSnapshotsUntil)
+			if (f.Length >= 6)
 			{
-				applied += MergeSnapshotGroup(f[5], 1u, ChestMin, ChestBitCount, ChestByteCount, int.MaxValue, out _);
+				chestApplied = MergeSnapshotGroup(f[5], 1u, ChestMin, ChestBitCount, ChestByteCount, int.MaxValue, out _);
 			}
 
+			int applied = storyApplied + chestApplied;
 			if (applied > 0)
 			{
 				Game.Log("fellowship: synced " + applied + " progress flag(s) from " + from.Name);
 				if (onField && !Game.Battle.InBattle)
 				{
 					Game.Screen.Notice("World progress synced with " + from.Name + " (+" + applied + ").");
-					if (affectsRoom && from.Map == Game.Field.Map && IsReloadableMap(Game.Field.Map))
+					if (from.Map == Game.Field.Map && IsReloadableMap(Game.Field.Map))
 					{
-						_needsMapReload = true;
-						_reloadAt = DateTime.UtcNow.AddMilliseconds(600);
+						if (affectsRoom)
+						{
+							_needsMapReload = true;
+							_reloadAt = DateTime.UtcNow.AddMilliseconds(600);
+						}
+						else if (chestApplied > 0)
+						{
+							_needsMapReload = true;
+							_reloadAt = DateTime.UtcNow.AddSeconds(2.0);
+						}
 					}
 				}
 			}
@@ -535,24 +305,6 @@ namespace Fellowship
 		{
 			DateTime now = DateTime.UtcNow;
 
-			if (IsPlayableField() && (now - _lastHookScan).TotalSeconds >= 1.0)
-			{
-				_lastHookScan = now;
-				HookMapRows();
-			}
-
-			if (TestChestResetEnabled
-				&& Game.Input.KeyPressed("F10")
-				&& IsPlayableField()
-				&& !Game.Battle.InBattle
-				&& !Game.Field.Busy
-				&& !Game.Menus.Showing
-				&& Game.Menus.Current == null
-				&& !Game.Dialogue.IsOpen)
-			{
-				ResetAllChestsLocal(true);
-			}
-
 			for (int i = _pendingSends.Count - 1; i >= 0; i--)
 			{
 				PendingFlag p = _pendingSends[i];
@@ -612,7 +364,7 @@ namespace Fellowship
 				_needsMapReload = false;
 				_lastReload = now;
 				int facing = ((int)Math.Round(Game.Hero.Yaw / 45f) % 8 + 8) % 8;
-				Game.Field.Warp(Game.Field.Map, Game.Hero.Position, facing);
+				Game.Field.Warp(Game.Field.Map, Game.Field.OnGround(Game.Hero.Position), facing);
 			}
 		}
 	}

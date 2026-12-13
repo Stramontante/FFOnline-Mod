@@ -28,12 +28,16 @@ namespace Fellowship
 			FellowshipService s = FellowshipService.Instance;
 			Menu.SetText("me", s == null ? "" : s.MyName + (s.AidReady ? "" : "   (aid resting)"));
 			_shown = s?.Travellers.ToList() ?? new List<Traveller>();
-			Menu.SetText("none", _shown.Count == 0 ? "No one else is travelling. Another OpenFF with this mod on your network appears here." : "");
-			_list.Items = _shown.Select(t => t.Name + (t.IsHost ? " [HOST]" : "") + "   " + (t.Map == s?.EffectiveMap ? "here" : t.Where)).ToList();
-			_list.SubItems = _shown.Select(t => t.Heroes.Count > 1
+			Menu.SetText("none", "");
+			List<string> items = _shown.Select(t => t.Name + (t.IsHost ? " [HOST]" : "") + "   " + (t.Map == s?.EffectiveMap ? "here" : t.Where)).ToList();
+			List<string> subItems = _shown.Select(t => t.Heroes.Count > 1
 				? t.Standing + "   " + string.Join(" & ", t.Heroes.Select(h => Journey.HeroNames[h])) + "   HP " + t.Hp + " / " + t.MaxHp
 				: t.Standing + "   Lv. " + t.Level + " " + t.Job + "   HP " + t.Hp + " / " + t.MaxHp).ToList();
-			_list.ColourOf = i => _shown[i].State == 1 ? MenuColour.Red : _shown[i].Map == Game.Field.Map ? MenuColour.White : MenuColour.PaleBlue;
+			items.Add("Unstuck / Safe Spot");
+			subItems.Add("Recover if stuck under map (press again for Ur)");
+			_list.Items = items;
+			_list.SubItems = subItems;
+			_list.ColourOf = i => i >= _shown.Count ? MenuColour.White : _shown[i].State == 1 ? MenuColour.Red : _shown[i].Map == s?.EffectiveMap ? MenuColour.White : MenuColour.PaleBlue;
 			_list.Show();
 			Describe();
 		}
@@ -41,6 +45,12 @@ namespace Fellowship
 		private void Describe()
 		{
 			int i = _list.Selected;
+			if (i == _shown.Count)
+			{
+				Menu.SetText("desc1", "Teleports you to a safe walkable spot in this room (or Ur on 2nd press).");
+				Menu.SetText("desc2", _shown.Count == 0 ? "No other travellers on LAN right now. A: run Unstuck." : "A: move to a safe spot if stuck under the map or behind walls.");
+				return;
+			}
 			if (i < 0 || i >= _shown.Count) { Menu.SetText("desc1", "F5..F8 speak to everyone; F9 hides the corner list."); Menu.SetText("desc2", "A traveller can be sent aid, given items or gil, and travelled to."); return; }
 			Traveller t = _shown[i];
 			Menu.SetText("desc1", t.Name + " is " + t.Standing + " on " + t.Where + (t.Said != null ? "   last said: \"" + t.Said + "\"" : ""));
@@ -58,6 +68,19 @@ namespace Fellowship
 		public override bool OnPress()
 		{
 			int i = _list.IndexAt(Menu.Focused);
+			if (i == _shown.Count)
+			{
+				if (FellowshipService.Instance != null && FellowshipService.Instance.RequestUnstuck())
+				{
+					Menu.SoundDecide();
+					Menu.Close();
+				}
+				else
+				{
+					Menu.SoundBeep();
+				}
+				return true;
+			}
 			if (i < 0 || i >= _shown.Count) { Menu.SoundBeep(); return true; }
 			PickedId = _shown[i].Id;
 			Menu.SoundDecide();

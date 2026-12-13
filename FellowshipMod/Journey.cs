@@ -494,7 +494,7 @@ namespace Fellowship
 					hasRecMask |= (1 << h);
 					_service.SendRecord(h, rec);
 				}
-				if (Known[h].Level > 0)
+				if (Known[h].Level > 0 && (!string.IsNullOrEmpty(rec) || Taken(h, out _)))
 				{
 					string job = (Known[h].Job ?? "").Replace('|', ' ');
 					_service.Send("EL|" + h + "|" + Known[h].Level + "|" + job);
@@ -1100,11 +1100,6 @@ namespace Fellowship
 					Game.Screen.Notice(HeroNames[_cursor] + " journeys with " + by.Name + " already.");
 					return;
 				}
-				if (_continuing && !MyHeroes.Contains(_cursor) && Known[_cursor].Level > 0 && Known[_cursor].Record == null)
-				{
-					Game.Screen.Notice(HeroNames[_cursor] + "'s record is not here yet.");
-					return;
-				}
 				_claiming = _cursor;
 				_claimedAt = DateTime.UtcNow;
 				_service.Claim(CurrentShrineClaims());
@@ -1208,7 +1203,11 @@ namespace Fellowship
 					}
 					Game.Party.AddMember(h);
 					PartyMember m = Game.Party.Member(h);
-					if (m != null && m.Level < 1) Game.Party.SetLevel(h, 1);
+					if (m != null && m.Level < 1)
+					{
+						Game.Party.SetLevel(h, 1);
+						Game.Party.Heal(h, 9999, true);
+					}
 				}
 				if (_hasDeliveredStash)
 				{
@@ -1242,7 +1241,11 @@ namespace Fellowship
 					}
 					if (!currentParty.Contains(newH)) Game.Party.AddMember(newH);
 					PartyMember m = Game.Party.Member(newH);
-					if (m != null && m.Level < 1) Game.Party.SetLevel(newH, 1);
+					if (m != null && m.Level < 1)
+					{
+						Game.Party.SetLevel(newH, 1);
+						Game.Party.Heal(newH, 9999, true);
+					}
 				}
 				if (_hasDeliveredStash)
 				{
@@ -1295,7 +1298,11 @@ namespace Fellowship
 				{
 					Game.Party.AddMember(h);
 					PartyMember m = Game.Party.Member(h);
-					if (m != null && m.Level < 1) Game.Party.SetLevel(h, 1);
+					if (m != null && m.Level < 1)
+					{
+						Game.Party.SetLevel(h, 1);
+						Game.Party.Heal(h, 9999, true);
+					}
 				}
 				Game.Party.HealAll();
 				Game.Party.Arrange(_picked);
@@ -1469,7 +1476,10 @@ namespace Fellowship
 				int pickedIdx = _picked.IndexOf(i);
 				KnownHero k = Known[i];
 				string name = HeroNames[i];
-				string standing = k.Level > 0 ? "Lv. " + k.Level + (k.Job.Length > 0 ? "  " + k.Job : "") : !string.IsNullOrEmpty(k.Record) ? "ready" : _continuing ? "not yet met" : "";
+				bool hasSavedRec = !string.IsNullOrEmpty(k.Record);
+				string standing = taken || MyHeroes.Contains(i) || hasSavedRec
+					? (k.Level > 0 ? "Lv. " + k.Level + (k.Job.Length > 0 ? "  " + k.Job : "") : "ready")
+					: (_continuing ? "available (Lv. 1)" : "");
 				string whose = taken
 					? by.Name + (by.IsHost ? " [HOST]" : "")
 					: pickedIdx == 0
@@ -1478,7 +1488,7 @@ namespace Fellowship
 							? (pickedIdx + 1) + (pickedIdx == 1 ? "nd" : pickedIdx == 2 ? "rd" : "th") + " (sub-party)"
 							: _continuing && MyHeroes.Contains(i)
 								? "you, last time"
-								: k.Level > 0 && k.Owner.Length > 0
+								: (hasSavedRec && k.Level > 0 && k.Owner.Length > 0)
 									? "with " + k.Owner
 									: "";
 				float w = Math.Max(Game.Draw.MeasureText(name, 14), Math.Max(Game.Draw.MeasureText(standing, 10), Game.Draw.MeasureText(whose, 10)));
