@@ -1,0 +1,11 @@
+/*
+!.gitignore
+!README.md
+!Publish_Mod.cmd
+!FellowshipMod/
+!dist/
+FellowshipMod/bin/
+FellowshipMod/obj/
+FellowshipMod/*.user
+dist/*.tmp
+dist/ffonline_launcher.json
